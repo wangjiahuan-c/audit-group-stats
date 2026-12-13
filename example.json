@@ -1,0 +1,12 @@
+{
+  "case_id": "demo",
+  "file": "example.csv",
+  "value": "response",
+  "unit": "mm",
+  "group": "arm",
+  "levels": ["A","B"],
+  "key": ["id"],
+  "missing": {"response":["NA"]},
+  "method": "welch",
+  "design_basis": "示例设定每个 id 为独立样本，比较两组总体均值，不预设等方差。"
+}
