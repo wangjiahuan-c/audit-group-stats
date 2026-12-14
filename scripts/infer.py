@@ -62,6 +62,20 @@ def resample(groups, fn, rng):
                 bootstrap_ci95=np.percentile(valid, [2.5, 97.5]) if len(valid) >= 1900 else None)
 
 
+def adjust_holm(p_values):
+    """Unified Holm-Bonferroni adjustment from raw p-values (for within- or cross-endpoint families)."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adjusted = [0.0] * m
+    prev = 0.0
+    for rank, idx in enumerate(order):
+        prev = max(prev, min(1.0, (m - rank) * float(p_values[idx])))
+        adjusted[idx] = prev
+    return adjusted
+
+
 def contrast(x, y, method, rng):
     if method == "rank":
         u, p = st.mannwhitneyu(x, y, alternative="two-sided", method="auto")
@@ -89,7 +103,44 @@ def contrast(x, y, method, rng):
     t = diff/se
     h = st.t.ppf(.975, df)*se
     return dict(method=method+" t", mean_difference=diff, se=se, t=t, df=df,
-                p=2*st.t.sf(abs(t), df), ci95=[diff-h, diff+h], **effect)
+                p=2*st.t.sf(abs(t), df), ci95=[diff-h, diff+h],
+                ci95_type="individual_two_sided_95", **effect)
+
+
+def independent_verify_contrast(x, y, method, computed, atol=1e-12, rtol=1e-9):
+    """Independently recompute primary contrast via scipy.stats to cross-check exact unrounded values."""
+    if method == "rank":
+        u_ref, p_ref = st.mannwhitneyu(x, y, alternative="two-sided", method="auto")
+        ok = bool(np.isclose(computed["U"], u_ref, rtol=rtol, atol=atol)
+                  and np.isclose(computed["p"], p_ref, rtol=rtol, atol=atol))
+        return dict(ok=ok, method="scipy.stats.mannwhitneyu", U_ref=float(u_ref), p_ref=float(p_ref), atol=atol, rtol=rtol)
+    if method == "paired":
+        res = st.ttest_rel(x, y)
+    elif method == "classic":
+        res = st.ttest_ind(x, y, equal_var=True)
+    else:
+        res = st.ttest_ind(x, y, equal_var=False)
+    ci_ref = res.confidence_interval(confidence_level=0.95)
+    diff_ref = float(np.mean(x - y)) if method == "paired" else float(np.mean(x) - np.mean(y))
+    checks = [
+        np.isclose(computed["mean_difference"], diff_ref, rtol=rtol, atol=atol),
+        np.isclose(computed["t"], float(res.statistic), rtol=rtol, atol=atol),
+        np.isclose(computed["df"], float(res.df), rtol=rtol, atol=atol),
+        np.isclose(computed["p"], float(res.pvalue), rtol=rtol, atol=atol),
+        np.isclose(computed["ci95"][0], float(ci_ref.low), rtol=rtol, atol=atol),
+        np.isclose(computed["ci95"][1], float(ci_ref.high), rtol=rtol, atol=atol),
+    ]
+    return dict(
+        ok=all(bool(c) for c in checks),
+        method=f"scipy.stats.{ 'ttest_rel' if method == 'paired' else 'ttest_ind' }",
+        mean_difference_ref=diff_ref,
+        t_ref=float(res.statistic),
+        df_ref=float(res.df),
+        p_ref=float(res.pvalue),
+        ci95_ref=[float(ci_ref.low), float(ci_ref.high)],
+        atol=atol,
+        rtol=rtol,
+    )
 
 
 def analyse(data, method):
@@ -129,9 +180,11 @@ def analyse(data, method):
             out["descriptive_eta2"] = resample(groups, eta, rng)
     pairs = [dict(first=names[i], second=names[j], **contrast(groups[i], groups[j], method, rng))
              for i, j in combinations(range(k), 2)]
-    prev = 0.
-    for i, row in enumerate(sorted(pairs, key=lambda r: r["p"])):
-        prev = max(prev, min(1., (len(pairs)-i)*row["p"]))
-        row["p_holm"] = prev
+    holms = adjust_holm([r["p"] for r in pairs])
+    for row, hp in zip(pairs, holms):
+        row["p_holm"] = hp
     out["contrasts"] = pairs
+    if pairs:
+        c0 = pairs[0]
+        out["independent_check"] = independent_verify_contrast(data[c0["first"]], data[c0["second"]], method, c0)
     return out

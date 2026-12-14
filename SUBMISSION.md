@@ -1,47 +1,38 @@
-# 可复核的组间比较 · audit-group-stats 1.0
+# 可复核的组间比较与双源对账门控 · `audit-group-stats` 2.0（`challenge-c0e1e220`）
 
 ## 好任务
 
-科研人员需要知道组间差异有多大、在哪些条件下可信。误删一次独立观测、把两张副本拼在一起或错配一次随访，都可能改变结果。这里聚焦连续指标的独立组和配对比较，让每个分母都能沿清洗表追溯到源记录，让结论同时具有方向、单位和不确定性。
+科研统计分析中最容易导致错误结论的决策是：**把无表头数据的首行误读成列名丢失样本、因纯空行中断解析、SQLite 对账漏比结局列而误报一致，或在主源未定且 CSV/SQLite 结局存在冲突时仍输出正式推断 p 值与确定性结论**。本作品确保先确定分析对象与双源一致性，再执行预指定检验与独立复算。
 
 ## 好作品
 
-将整个目录交给支持 SKILL.md 的 Agent，要求它按案例字典分析真实数据并核对结果。指令见 [SKILL.md](SKILL.md)。计算脚本只需 Python 3.10+、NumPy、pandas、SciPy、Matplotlib 和标准库 SQLite。使用已有科学 Python 环境即可。以下为可选的本地复现环境和最小调用，实测 Python 3.12.13。依赖来自 PyPI，脚本及示例均随包提供，不需要网络服务。
+依赖 Python 3.10+、NumPy、pandas、SciPy、Matplotlib 与标准库 SQLite（无需联网）。入口见 [`SKILL.md`](SKILL.md)，最小复跑命令：
 
 ```sh
-python -m pip install numpy==2.5.5 pandas==3.1.2 scipy==1.18.1 matplotlib==3.11.2
 python -B scripts/run.py example.json demo-output
 ```
 
-### 示例与手算核对
+### 核心改进（v1.0 → v2.0）
+1. **明示列序的无表头与空行/坏行分离**：支持 `"header": false` + `"columns": [...]`（保留第 1 行记录与前导零 ID）；纯空行单独记账至 `blank_lines` 而不误报 `Ragged row`；分隔符全空记录入 `empty_delimited_lines`，真正错列坏行报告精确行号并失败退出。
+2. **SQLite 对账列覆盖与主源门控**：自动校验 `compare` 是否覆盖组别、结局、键、受试者、筛选列与协变量（漏列报 `missing_from_compare`）；支持声明的缺失码与数值容差（`compare_atol`/`compare_rtol`），按多重集合乱序不变比对；指定 `primary_source` 时依主源分析并报差异，未指定主源且存在差异/漏列时暂停正式推断，仅保留 `provisional_by_source` 与差异清单，禁止输出确定性结论。
+3. **分母守恒与防静默漏组**：记录 `denominators`（`raw_rows`、`distinct_units`、`included_rows`、`valid_pairs`），显式披露 `undeclared_groups`。
+4. **独立复算与同源图注/结论**：`infer.py` 自动用 `scipy.stats` 在未舍入值上独立交叉复算主对比（`independent_check`），新增跨端点统一校正函数 `adjust_holm(p_values)`；从同一结果生成 `figure_caption` 与 `conclusion_frame`，明确单位、分母及“单项双侧 95% 区间（非同时区间）”。
 
-[示例输入](example.csv) 中 id 是独立样本键，arm 是组别，response 是长度，单位 mm。按 [示例计划](example.json) 处理，同键同值只留首条，NA 为缺失。10 行中第 5、10 条数据记录分别为重复与缺失。有效的 A 组为 1、2、3、4，B 组为 2、3、4、5。
+### 示例与手算核对（[example.csv](example.csv)、[example.json](example.json)，示意非正式案例）
+10 行数据经去重（1 条）与缺失排除（1 条）得有效 A=`[1,2,3,4]`、B=`[2,3,4,5]`（单位 mm），Welch 均值差 A−B = `−1.00` mm，t(6) = `−1.0954`，双侧 p = `0.3153`，单项 95% CI `[−3.2337, 1.2337]` mm，`independent_check.ok = true`。
 
-**以下仅为示例输出**。两组均值 2.5 和 3.5 mm，样本方差均为 5/3 mm²。A 减 B 为 −1.00 mm，标准误 √(5/6)，Welch t(6) = −1.0954，双侧 p = 0.3153，95% CI [−3.2337, 1.2337] mm，Cohen d = −0.7746。小样本区间跨零，现有证据不足以确定总体方向。缺失的 B 组观测可能导致偏差。未给实际意义阈值，不能断言等效。用未舍入结果复算，示例展示值允许最后一位舍入误差。
-
-### 如何换成自己的数据
-
-将示例计划复制到工作区。指定 case_id、file、value、unit、group、levels、method 和 design_basis。路径按命令运行目录解析，末参数使用新目录以免覆盖证据。levels 按比较方向列出，按字符串匹配，列表外记录单列。设计依据应说明单位为何独立或如何配对。输入为带标题的 UTF-8 CSV（可设 sep），或指定 table 的 .db、.sqlite、.sqlite3 静态快照。每次运行只分析一个端点。
-
-| 选项 | 使用条件与处理 |
-|---|---|
-| missing、range | 分别为逐列缺失字符串数组的字典、结局合法闭区间。去首尾空格，空串及 SQL NULL 缺失，其他非数值单独标记。仅按字典排除越界值，合法的零应保留。 |
-| key、drop_exact | key 为真实唯一键字段数组。同键同值保留首条，同键冲突隔离整键。没有键时仅标记，明确允许时才设 drop_exact 为 true。缺失计数独立于互斥的排除原因。 |
-| method | describe 仅描述，welch 比较独立均值，classic 用合并方差，rank 比较独立分布，paired 用配对 t。配对长表另设 subject 为个体列，唯一键通常由个体和时间点构成。 |
-| database、table、compare、numeric | CSV 同时有 SQLite 副本时，填写库路径、表、同名对账列数组及其中的数值列数组。例如 compare 为 ["id","arm","response"]，numeric 为 ["response"]。核对原始元组和重数，空串与 NULL 同计，数值按浮点转换后精确匹配。精度差异、异名列或特殊缺失码需另写映射并复核。 |
-
-### 结果如何读
-
-- source.* 为输入副本，raw.csv 为读取快照，audit.csv 用从 1 开始的数据记录号与之关联。clean.csv 给出实际分析行，回连 raw.csv 可恢复全字段。plan.json、脚本副本、analysis.json 的来源哈希、软件版本和流程计数支持重放。复制到其他设备时将计划中的输入路径改到对应快照，并在新目录重跑。涉及数据库时保留 query.sql、sql_rows.csv 和字段结构。
-- 组内给 n、均值、样本标准差、线性分位数、范围、偏度及均值 t 区间。Shapiro-Wilk 限非常量且 3 至 5000 个观测；独立组用以中位数为中心的 Levene，配对看差值。distribution.png 的箱体为 Q1 至 Q3，线为中位数，须延伸到 1.5 IQR 围栏内的最远观测，散点显示全部纳入值。配对图以线连接个体。组内或差值有至少 4 个数时才标记围栏外记录。主分析保留，敏感性分析排除标记行或整对。
-- contrasts 的方向是 first 减 second。原单位差用对应 t 区间。独立 d 用合并标准差，g 为小样本近似校正，配对 dz 用差值标准差。三组以上先看 omnibus，Welch 用逆方差加权和近似自由度，描述性 η² 为组间平方和占总平方和之比。秩路线报告 Kruskal-Wallis 和 (H−k+1)/(N−k)，两两 Mann-Whitney 配 Cliff δ（胜率减负率）。并列较多且样本很小时另做置换校验。
-- p_holm 校正同一端点所有组对，区间为逐项双侧 95%，不能当同时置信区间。d、dz、δ、描述性 η² 采用组内或整对差值的百分位自助法，种子 1729，2000 次，有限结果不足 1900 次不报区间。小样本时分位区间不稳定。零方差、组缺失、字段冲突、未明单位或设计等查看 blocked、review、error。单组筛选后损失过半会暂停推断，这是复核提示线。数据库失败或对账不一致时 CSV 结果仅供暂查。解决问题后另建目录复跑。
-- 该工具适合少量组别、可放入内存的静态表。聚类相关、复杂纵向研究、生存模型等须另选方法。最终由 Agent 按真实契约汇总，不能用计算脚本退出码代替验收。
+**适用边界与恢复**：适合预指定的连续结局组间/配对比较与双源核对；不按数据集名猜任务，不自动二分连续变量或删影响点；遇数据库失败、漏比列、未定主源差异或零方差时诚实输出 `status: "partial"` 与具体原因。
 
 ## 好效果
 
-本地以 scikit-learn 1.10.0 自带的 Iris 和 Wine 数据做独立数值复核，按 target 分组取第一列，使用相同输入和独立行假设。与 statsmodels 0.15.0 的 anova_oneway、multipletests 和 SciPy ttest_ind 交叉检查，总体 F、自由度、p、各组对 t、区间和 Holm 校正 p 在相对容差 1e−9 内一致。复核只针对算法，数据版本与正式案例可能不同。
+> 声明：以下为本地同输入离线对照（Windows、Python 3.12、SciPy 1.18.1、statsmodels/scikit-learn 交叉验证；未实测基础 Agent，未运行平台隐藏案例，不虚构平台分）。
 
-同一份 Iris 表上，直接全行去重使观测从 150 降到 149，Welch F 从 138.9083 变为 140.4198。没有样本键时无法仅凭数值相同认定重复采集，因此默认保留并标明两行。另在同一 CSV 的 SQLite 副本中改动一个组别，行数对账仍相等，逐元组检查找出两侧各一条未匹配记录。上述对照展示具体检查的作用。正式基础 Agent 对比、效率提升和评分由平台产生。
+| 相同输入测试项 | 旧版 v1.0 | 新版 v2.0 |
+|---|---|---|
+| 6 行无表头数据（A=`1,2,4`, B=`5,7,8`）与含尾空行 6 行数据 | 无表头首行被当列名导致失败；尾空行触发 `Ragged row` 崩溃 | 两者均准确读出 **6 条**（保留前导零 ID，尾空行记 `blank_lines=[8]`）；真坏行报精确 `line 3` |
+| A=`1,2,4` vs B=`5,7,8` 精确 Welch 独立复算（两轮干净目录） | 无内置独立复算校验 | A−B = `−4.333333333333334`（`−13/3`），`df = 4.0`，双侧 `p = 0.02548148`，95% CI `[−7.79617, −0.87050]`，`independent_check.ok = true` |
+| SQLite 同组改一结局 `8→9` 且 `compare` 漏比结局列 | 报 `status="ok"`，差异 `0` | 检出 `missing_from_compare=["response"]`，标 `partial` 并暂停正式推断 |
+| SQLite 同组改一结局 `8→9` 且未指定主源 / 重复 1 条记录 / 乱序 | 报 `partial` 却仍输出完整 `contrasts` 推断量 | 乱序保持 `ok`；改结局与重复记录均检出，未定主源时**暂停推断**并保留 `provisional_by_source`；显式指定 `primary_source="csv"` 时才按主源推断并披露差异 |
+| 原有回归（示例、scikit-learn Iris 150 非 bezdek 结构冒烟、Wine 178、Synthetic Concrete 1030 结构冒烟、冲突/缺失/配对/Holm） | 全通过 | **全通过（零退步）** |
 
-维护时同步更新示例、算法和版本说明。回归检查至少重算示例，打乱配对行序、引入同键冲突、检查零方差和数据库差异，确认异常会留痕且不产生伪精确结论。
+**当前未解决的限制**：默认脚本仅直接执行连续指标的组间/配对比较（`describe`/`welch`/`classic`/`rank`/`paired`）；若案例工单明确要求多元回归、广义线性模型、生存分析或列联表 Fisher/卡方检验，仍需按 `SKILL.md` 指引在 `/app/work` 编写案例专用短脚本补充并独立复算。
