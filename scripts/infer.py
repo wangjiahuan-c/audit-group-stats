@@ -1,4 +1,4 @@
-"""Two-sided inference for a continuous endpoint. Each vector is one group."""
+"""Two-sided inference for continuous endpoints (group comparisons & continuous relationships)."""
 from itertools import combinations
 import numpy as np
 from scipy import stats as st
@@ -113,7 +113,8 @@ def independent_verify_contrast(x, y, method, computed, atol=1e-12, rtol=1e-9):
         u_ref, p_ref = st.mannwhitneyu(x, y, alternative="two-sided", method="auto")
         ok = bool(np.isclose(computed["U"], u_ref, rtol=rtol, atol=atol)
                   and np.isclose(computed["p"], p_ref, rtol=rtol, atol=atol))
-        return dict(ok=ok, method="scipy.stats.mannwhitneyu", U_ref=float(u_ref), p_ref=float(p_ref), atol=atol, rtol=rtol)
+        return dict(ok=ok, method="scipy.stats.mannwhitneyu", n_first=len(x), n_second=len(y),
+                    U_ref=float(u_ref), p_ref=float(p_ref), atol=atol, rtol=rtol)
     if method == "paired":
         res = st.ttest_rel(x, y)
     elif method == "classic":
@@ -132,7 +133,10 @@ def independent_verify_contrast(x, y, method, computed, atol=1e-12, rtol=1e-9):
     ]
     return dict(
         ok=all(bool(c) for c in checks),
-        method=f"scipy.stats.{ 'ttest_rel' if method == 'paired' else 'ttest_ind' }",
+        method=f"scipy.stats.{'ttest_rel' if method == 'paired' else 'ttest_ind'}",
+        n_first=len(x),
+        n_second=len(y),
+        direction="positive" if diff_ref > 0 else ("negative" if diff_ref < 0 else "zero"),
         mean_difference_ref=diff_ref,
         t_ref=float(res.statistic),
         df_ref=float(res.df),
@@ -141,6 +145,61 @@ def independent_verify_contrast(x, y, method, computed, atol=1e-12, rtol=1e-9):
         atol=atol,
         rtol=rtol,
     )
+
+
+def analyse_continuous(x, y):
+    """Continuous predictor-outcome analysis without artificial grouping (Pearson, Spearman, OLS slope + 95% CI)."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    n = len(x)
+    out = dict(x=describe(x), y=describe(y), n=n)
+    if n < 3 or not np.ptp(x) or not np.ptp(y):
+        return dict(out, blocked="Need n >= 3 with non-zero variance in both predictor and outcome")
+    lr = st.linregress(x, y)
+    df = n - 2
+    t_crit = float(st.t.ppf(0.975, df))
+    slope = float(lr.slope)
+    se_slope = float(lr.stderr)
+    slope_ci95 = [slope - t_crit * se_slope, slope + t_crit * se_slope]
+    pr, pp = st.pearsonr(x, y)
+    sr, sp = st.spearmanr(x, y)
+    # Fisher-z 95% CI for Pearson r when n >= 4 and |r| < 1
+    if n >= 4 and abs(pr) < 1.0:
+        z = float(np.arctanh(pr))
+        z_se = 1.0 / np.sqrt(n - 3)
+        r_ci95 = [float(np.tanh(z - 1.959963984540054 * z_se)), float(np.tanh(z + 1.959963984540054 * z_se))]
+    else:
+        r_ci95 = None
+    # Independent cross-check via numpy polyfit / cov
+    cov_xy = float(np.cov(x, y, ddof=1)[0, 1])
+    var_x = float(np.var(x, ddof=1))
+    slope_ref = cov_xy / var_x
+    r_ref = cov_xy / np.sqrt(var_x * float(np.var(y, ddof=1)))
+    indep_ok = bool(np.isclose(slope, slope_ref, rtol=1e-9, atol=1e-12) and np.isclose(pr, r_ref, rtol=1e-9, atol=1e-12))
+    out["continuous"] = dict(
+        method="OLS + Pearson/Spearman",
+        n=n,
+        df=df,
+        slope=slope,
+        slope_se=se_slope,
+        slope_ci95=slope_ci95,
+        intercept=float(lr.intercept),
+        r2=float(pr * pr),
+        pearson_r=float(pr),
+        pearson_ci95=r_ci95,
+        pearson_p=float(pp),
+        spearman_rho=float(sr),
+        spearman_p=float(sp),
+        direction="positive" if slope > 0 else ("negative" if slope < 0 else "zero"),
+    )
+    out["independent_check"] = dict(
+        ok=indep_ok,
+        method="numpy_cov_slope_and_r",
+        n=n,
+        slope_ref=slope_ref,
+        pearson_r_ref=float(r_ref),
+    )
+    return out
 
 
 def analyse(data, method):
