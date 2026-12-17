@@ -1,4 +1,4 @@
-"""Two-sided inference for continuous endpoints (group comparisons & continuous relationships)."""
+"""Two-sided inference for a continuous endpoint. Each vector is one group."""
 from itertools import combinations
 import numpy as np
 from scipy import stats as st
@@ -62,20 +62,6 @@ def resample(groups, fn, rng):
                 bootstrap_ci95=np.percentile(valid, [2.5, 97.5]) if len(valid) >= 1900 else None)
 
 
-def adjust_holm(p_values):
-    """Unified Holm-Bonferroni adjustment from raw p-values (for within- or cross-endpoint families)."""
-    m = len(p_values)
-    if m == 0:
-        return []
-    order = sorted(range(m), key=lambda i: p_values[i])
-    adjusted = [0.0] * m
-    prev = 0.0
-    for rank, idx in enumerate(order):
-        prev = max(prev, min(1.0, (m - rank) * float(p_values[idx])))
-        adjusted[idx] = prev
-    return adjusted
-
-
 def contrast(x, y, method, rng):
     if method == "rank":
         u, p = st.mannwhitneyu(x, y, alternative="two-sided", method="auto")
@@ -103,102 +89,43 @@ def contrast(x, y, method, rng):
     t = diff/se
     h = st.t.ppf(.975, df)*se
     return dict(method=method+" t", mean_difference=diff, se=se, t=t, df=df,
-                p=2*st.t.sf(abs(t), df), ci95=[diff-h, diff+h],
-                ci95_type="individual_two_sided_95", **effect)
+                p=2*st.t.sf(abs(t), df), ci95=[diff-h, diff+h], **effect)
 
 
-def independent_verify_contrast(x, y, method, computed, atol=1e-12, rtol=1e-9):
-    """Independently recompute primary contrast via scipy.stats to cross-check exact unrounded values."""
+def verify(x, y, method, row):
     if method == "rank":
-        u_ref, p_ref = st.mannwhitneyu(x, y, alternative="two-sided", method="auto")
-        ok = bool(np.isclose(computed["U"], u_ref, rtol=rtol, atol=atol)
-                  and np.isclose(computed["p"], p_ref, rtol=rtol, atol=atol))
-        return dict(ok=ok, method="scipy.stats.mannwhitneyu", n_first=len(x), n_second=len(y),
-                    U_ref=float(u_ref), p_ref=float(p_ref), atol=atol, rtol=rtol)
-    if method == "paired":
-        res = st.ttest_rel(x, y)
-    elif method == "classic":
-        res = st.ttest_ind(x, y, equal_var=True)
+        u = st.rankdata(np.r_[x, y])[:len(x)].sum()-len(x)*(len(x)+1)/2
+        actual = [row["U"], row["cliffs_delta"]["value"]]
+        ref = [u, 2*u/(len(x)*len(y))-1]
     else:
-        res = st.ttest_ind(x, y, equal_var=False)
-    ci_ref = res.confidence_interval(confidence_level=0.95)
-    diff_ref = float(np.mean(x - y)) if method == "paired" else float(np.mean(x) - np.mean(y))
-    checks = [
-        np.isclose(computed["mean_difference"], diff_ref, rtol=rtol, atol=atol),
-        np.isclose(computed["t"], float(res.statistic), rtol=rtol, atol=atol),
-        np.isclose(computed["df"], float(res.df), rtol=rtol, atol=atol),
-        np.isclose(computed["p"], float(res.pvalue), rtol=rtol, atol=atol),
-        np.isclose(computed["ci95"][0], float(ci_ref.low), rtol=rtol, atol=atol),
-        np.isclose(computed["ci95"][1], float(ci_ref.high), rtol=rtol, atol=atol),
-    ]
-    return dict(
-        ok=all(bool(c) for c in checks),
-        method=f"scipy.stats.{'ttest_rel' if method == 'paired' else 'ttest_ind'}",
-        n_first=len(x),
-        n_second=len(y),
-        direction="positive" if diff_ref > 0 else ("negative" if diff_ref < 0 else "zero"),
-        mean_difference_ref=diff_ref,
-        t_ref=float(res.statistic),
-        df_ref=float(res.df),
-        p_ref=float(res.pvalue),
-        ci95_ref=[float(ci_ref.low), float(ci_ref.high)],
-        atol=atol,
-        rtol=rtol,
-    )
+        t = st.ttest_rel(x, y) if method == "paired" else st.ttest_ind(x, y, equal_var=method == "classic")
+        diff = (x-y).mean() if method == "paired" else x.mean()-y.mean()
+        actual = [row["mean_difference"], row["t"], row["df"], row["p"], *row["ci95"]]
+        ref = [diff, t.statistic, t.df, t.pvalue, *t.confidence_interval()]
+    return np.allclose(actual, ref, rtol=1e-9, atol=1e-12)
 
 
-def analyse_continuous(x, y):
-    """Continuous predictor-outcome analysis without artificial grouping (Pearson, Spearman, OLS slope + 95% CI)."""
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
+def analyse_continuous(x, y, describe_only):
     n = len(x)
-    out = dict(x=describe(x), y=describe(y), n=n)
+    out = dict(n=n, x=describe(x), y=describe(y))
+    if describe_only:
+        return out
     if n < 3 or not np.ptp(x) or not np.ptp(y):
-        return dict(out, blocked="Need n >= 3 with non-zero variance in both predictor and outcome")
-    lr = st.linregress(x, y)
-    df = n - 2
-    t_crit = float(st.t.ppf(0.975, df))
-    slope = float(lr.slope)
-    se_slope = float(lr.stderr)
-    slope_ci95 = [slope - t_crit * se_slope, slope + t_crit * se_slope]
-    pr, pp = st.pearsonr(x, y)
-    sr, sp = st.spearmanr(x, y)
-    # Fisher-z 95% CI for Pearson r when n >= 4 and |r| < 1
-    if n >= 4 and abs(pr) < 1.0:
-        z = float(np.arctanh(pr))
-        z_se = 1.0 / np.sqrt(n - 3)
-        r_ci95 = [float(np.tanh(z - 1.959963984540054 * z_se)), float(np.tanh(z + 1.959963984540054 * z_se))]
-    else:
-        r_ci95 = None
-    # Independent cross-check via numpy polyfit / cov
-    cov_xy = float(np.cov(x, y, ddof=1)[0, 1])
-    var_x = float(np.var(x, ddof=1))
-    slope_ref = cov_xy / var_x
-    r_ref = cov_xy / np.sqrt(var_x * float(np.var(y, ddof=1)))
-    indep_ok = bool(np.isclose(slope, slope_ref, rtol=1e-9, atol=1e-12) and np.isclose(pr, r_ref, rtol=1e-9, atol=1e-12))
-    out["continuous"] = dict(
-        method="OLS + Pearson/Spearman",
-        n=n,
-        df=df,
-        slope=slope,
-        slope_se=se_slope,
-        slope_ci95=slope_ci95,
-        intercept=float(lr.intercept),
-        r2=float(pr * pr),
-        pearson_r=float(pr),
-        pearson_ci95=r_ci95,
-        pearson_p=float(pp),
-        spearman_rho=float(sr),
-        spearman_p=float(sp),
-        direction="positive" if slope > 0 else ("negative" if slope < 0 else "zero"),
-    )
-    out["independent_check"] = dict(
-        ok=indep_ok,
-        method="numpy_cov_slope_and_r",
-        n=n,
-        slope_ref=slope_ref,
-        pearson_r_ref=float(r_ref),
-    )
+        return dict(out, blocked="Need n >= 3 and variation in both variables")
+    fit = st.linregress(x, y)
+    h = st.t.ppf(.975, n-2)*fit.stderr
+    r = st.pearsonr(x, y)
+    rho, p = st.spearmanr(x, y)
+    out["continuous"] = dict(method="OLS + Pearson/Spearman", n=n, df=n-2,
+        slope=fit.slope, intercept=fit.intercept, slope_se=fit.stderr, slope_p=fit.pvalue,
+        slope_ci95=[fit.slope-h, fit.slope+h], r2=r.statistic**2,
+        pearson_r=r.statistic, pearson_p=r.pvalue,
+        pearson_ci95=list(r.confidence_interval()) if n >= 4 and abs(r.statistic) < 1 else None,
+        spearman_rho=rho, spearman_p=p)
+    a, b = x-x.mean(), y-y.mean()
+    ref = [a@b/(a@a), a@b/np.sqrt((a@a)*(b@b)), np.corrcoef(st.rankdata(x), st.rankdata(y))[0, 1]]
+    out["independent_check"] = dict(method="centered slope, Pearson and rank correlation",
+        ok=np.allclose([fit.slope, r.statistic, rho], ref, rtol=1e-9, atol=1e-12))
     return out
 
 
@@ -239,11 +166,12 @@ def analyse(data, method):
             out["descriptive_eta2"] = resample(groups, eta, rng)
     pairs = [dict(first=names[i], second=names[j], **contrast(groups[i], groups[j], method, rng))
              for i, j in combinations(range(k), 2)]
-    holms = adjust_holm([r["p"] for r in pairs])
-    for row, hp in zip(pairs, holms):
-        row["p_holm"] = hp
+    prev = 0.
+    for i, row in enumerate(sorted(pairs, key=lambda r: r["p"])):
+        prev = max(prev, min(1., (len(pairs)-i)*row["p"]))
+        row["p_holm"] = prev
     out["contrasts"] = pairs
-    if pairs:
-        c0 = pairs[0]
-        out["independent_check"] = independent_verify_contrast(data[c0["first"]], data[c0["second"]], method, c0)
+    checks = [verify(data[r["first"]], data[r["second"]], method, r) for r in pairs]
+    out["independent_check"] = dict(method="rank sums" if method == "rank" else "SciPy t tests",
+                                    comparisons=len(checks), ok=all(checks))
     return out
